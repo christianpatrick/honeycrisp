@@ -153,6 +153,35 @@ struct MessagesToolsTests {
         }
     }
 
+    @Test("reactions reach the client with who, what, and when")
+    func reactionsJSON() async throws {
+        let heart = MessageReaction(
+            sender: "me", emoji: "\u{2764}\u{FE0F}",
+            at: Date(timeIntervalSinceReferenceDate: 800_000_300))
+        let service = FakeMessagesService()
+        await service.setHistoryResult([
+            MessageHit(
+                conversation: "Studio friends", conversationId: "iMessage;+;chat123",
+                sender: "alex@studio.com", text: "lunch friday?",
+                at: Date(timeIntervalSinceReferenceDate: 800_000_200), reactions: [heart])
+        ])
+        await service.setRecentResult([
+            Conversation(
+                id: "iMessage;+;chat123", name: "Studio friends", isGroup: true,
+                participants: ["alex@studio.com"], lastMessage: "lunch friday?",
+                lastFromMe: false, lastAt: Date(timeIntervalSinceReferenceDate: 800_000_200),
+                unreadCount: 0, lastMessageReactions: [heart])
+        ])
+        let tools = MessagesTools(service: service)
+        let json = #"[{"at":"2026-05-09T06:18:20Z","emoji":"\#u{2764}\#u{FE0F}","sender":"me"}]"#
+
+        let history = try await tools.execute(
+            action: "history", arguments: ["conversation": "Studio friends"], defaultLimit: 20)
+        #expect(history.content.contains("\"reactions\":\(json)"))
+        let recent = try await tools.execute(action: "recent", arguments: [:], defaultLimit: 20)
+        #expect(recent.content.contains("\"last_message_reactions\":\(json)"))
+    }
+
     @Test("there is no draft action; iMessage cannot draft, only send")
     func noDraft() async {
         let tools = MessagesTools(service: FakeMessagesService())

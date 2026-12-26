@@ -25,4 +25,19 @@ struct MessagesIntegrationTests {
         let database = ChatDatabase()
         _ = try await database.searchMessages(query: "the", contact: nil, since: nil, until: nil, limit: 5)
     }
+
+    @Test("reactions read from the real database with a sender and an emoji")
+    func reactions() async throws {
+        let database = ChatDatabase()
+        let messages = try await database.searchMessages(
+            query: nil, contact: nil, since: Date(timeIntervalSinceNow: -90 * 86_400), until: nil,
+            limit: 2000)
+        let reactions = messages.flatMap(\.reactions)
+        #expect(!reactions.isEmpty)
+        for reaction in reactions {
+            #expect(!reaction.sender.isEmpty)
+            #expect(!reaction.emoji.isEmpty)
+            #expect(reaction.at.timeIntervalSinceReferenceDate > 0)
+        }
+    }
 }

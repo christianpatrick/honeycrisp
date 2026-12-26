@@ -4,8 +4,10 @@ import Testing
 import HoneycrispCore
 
 /// Builds a temp database with the real chat.db schema subset, so the SQL in
-/// ChatDatabase is exercised for real without any TCC grant.
-private func makeFixture() throws -> URL {
+/// ChatDatabase is exercised for real without any TCC grant. Reactions are
+/// added on top of the base rows; `emojiColumn: false` is a database from
+/// before Messages had any-emoji reactions.
+private func makeFixture(reactions: [ReactionRow] = [], emojiColumn: Bool = true) throws -> URL {
     let url = FileManager.default.temporaryDirectory
         .appendingPathComponent("honeycrisp-tests-\(UUID().uuidString)", isDirectory: true)
         .appendingPathComponent("chat.db")
@@ -37,7 +39,7 @@ private func makeFixture() throws -> URL {
     let statements = """
         CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, chat_identifier TEXT, display_name TEXT, style INTEGER);
         CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT, service TEXT);
-        CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, attributedBody BLOB, handle_id INTEGER DEFAULT 0, is_from_me INTEGER DEFAULT 0, date INTEGER, is_read INTEGER DEFAULT 0, item_type INTEGER DEFAULT 0, associated_message_type INTEGER DEFAULT 0);
+        CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, attributedBody BLOB, handle_id INTEGER DEFAULT 0, is_from_me INTEGER DEFAULT 0, date INTEGER, is_read INTEGER DEFAULT 0, item_type INTEGER DEFAULT 0, associated_message_type INTEGER DEFAULT 0, associated_message_guid TEXT\(emojiColumn ? ", associated_message_emoji TEXT" : ""));
         CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER, message_date INTEGER);
         CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
 
@@ -71,7 +73,34 @@ private func makeFixture() throws -> URL {
         let message = String(cString: sqlite3_errmsg(db))
         throw ToolFailure("fixture SQL failed: \(message)")
     }
+    for (index, reaction) in reactions.enumerated() {
+        let row = 100 + index
+        let date = ns(reaction.at)
+        let emoji = reaction.emoji.map { "'\($0)'" } ?? "NULL"
+        let insert = """
+            INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, date, is_read, associated_message_type, associated_message_guid\(emojiColumn ? ", associated_message_emoji" : "")) VALUES
+                (\(row), 'r\(row)', 'Reacted', \(reaction.handle), \(reaction.handle == 0 ? 1 : 0), \(date), 0, \(reaction.type), '\(reaction.target)'\(emojiColumn ? ", \(emoji)" : ""));
+            INSERT INTO chat_message_join VALUES (\(reaction.chat), \(row), \(date));
+            """
+        guard sqlite3_exec(db, insert, nil, nil, nil) == SQLITE_OK else {
+            throw ToolFailure("reaction SQL failed: \(String(cString: sqlite3_errmsg(db)))")
+        }
+    }
     return url
+}
+
+/// One reaction row the way Messages stores it. Handle 0 is me.
+private struct ReactionRow {
+    var chat: Int
+    var handle: Int
+    var type: Int
+    var target: String
+    var at: Int64
+    var emoji: String?
+}
+
+private func appleDate(_ seconds: Double) -> Date {
+    Date(timeIntervalSinceReferenceDate: seconds)
 }
 
 @Suite("Chat database")
@@ -208,6 +237,143 @@ struct ChatDatabaseTests {
         let recent = try await database.recentConversations(
             limit: 10, since: since, unreadOnly: false)
         #expect(recent.map(\.id) == ["iMessage;+;chat123"])
+    }
+
+    @Test(
+        "history shows who reacted and with which tapback, and adds no rows",
+        arguments: [
+            (2000, "\u{2764}\u{FE0F}"), (2001, "\u{1F44D}"), (2002, "\u{1F44E}"),
+            (2003, "\u{1F602}"), (2004, "\u{203C}\u{FE0F}"), (2005, "\u{2753}"),
+        ])
+    func historyReactions(type: Int, emoji: String) async throws {
+        let database = ChatDatabase(
+            path: try makeFixture(reactions: [
+                ReactionRow(chat: 1, handle: 0, type: type, target: "p:0/m1", at: 800_000_500),
+                ReactionRow(chat: 1, handle: 1, type: type, target: "p:0/m2", at: 800_000_600),
+            ]).path)
+        let transcript = try await database.history(
+            conversation: "+15551234567", since: nil, limit: 10)
+        #expect(transcript.map(\.text) == ["running 10 min late", "ok!"])
+        #expect(
+            transcript.map(\.reactions) == [
+                [MessageReaction(sender: "me", emoji: emoji, at: appleDate(800_000_500))],
+                [MessageReaction(sender: "+15551234567", emoji: emoji, at: appleDate(800_000_600))],
+            ])
+    }
+
+    @Test("any emoji and stickers read as reactions")
+    func emojiAndStickerReactions() async throws {
+        let database = ChatDatabase(
+            path: try makeFixture(reactions: [
+                ReactionRow(
+                    chat: 1, handle: 0, type: 2006, target: "p:0/m1", at: 800_000_500,
+                    emoji: "\u{1F389}"),
+                ReactionRow(chat: 1, handle: 1, type: 2007, target: "p:0/m2", at: 800_000_600),
+            ]).path)
+        let transcript = try await database.history(
+            conversation: "+15551234567", since: nil, limit: 10)
+        #expect(transcript.flatMap(\.reactions).map(\.emoji) == ["\u{1F389}", "(sticker)"])
+    }
+
+    @Test(
+        "every form of the target GUID reaches its message",
+        arguments: ["p:0/m1", "p:2/m1", "bp:m1", "m1"])
+    func reactionTargets(target: String) async throws {
+        let database = ChatDatabase(
+            path: try makeFixture(reactions: [
+                ReactionRow(chat: 1, handle: 0, type: 2000, target: target, at: 800_000_500)
+            ]).path)
+        let transcript = try await database.history(
+            conversation: "+15551234567", since: nil, limit: 10)
+        #expect(transcript.map(\.reactions.count) == [1, 0])
+    }
+
+    @Test("a changed reaction shows the new one, and a removed one is gone")
+    func reactionChanges() async throws {
+        let database = ChatDatabase(
+            path: try makeFixture(reactions: [
+                // Changed from a heart to a thumbs up, removal written first.
+                ReactionRow(chat: 2, handle: 2, type: 2000, target: "p:0/m5", at: 800_000_500),
+                ReactionRow(chat: 2, handle: 2, type: 3000, target: "p:0/m5", at: 800_000_510),
+                ReactionRow(chat: 2, handle: 2, type: 2001, target: "p:0/m5", at: 800_000_510),
+                // The same change with the removal written last.
+                ReactionRow(chat: 2, handle: 0, type: 2000, target: "p:0/m5", at: 800_000_520),
+                ReactionRow(chat: 2, handle: 0, type: 2003, target: "p:0/m5", at: 800_000_530),
+                ReactionRow(chat: 2, handle: 0, type: 3000, target: "p:0/m5", at: 800_000_530),
+                // Taken back for good.
+                ReactionRow(
+                    chat: 2, handle: 3, type: 2006, target: "p:0/m3", at: 800_000_540,
+                    emoji: "\u{1F389}"),
+                ReactionRow(
+                    chat: 2, handle: 3, type: 3006, target: "p:0/m3", at: 800_000_550,
+                    emoji: "\u{1F389}"),
+            ]).path)
+        let transcript = try await database.history(
+            conversation: "Studio friends", since: nil, limit: 10)
+        #expect(transcript.map(\.text) == ["lunch friday?", "see you there"])
+        #expect(transcript.first?.reactions == [])
+        #expect(
+            transcript.last?.reactions == [
+                MessageReaction(
+                    sender: "alex@studio.com", emoji: "\u{1F44D}", at: appleDate(800_000_510)),
+                MessageReaction(sender: "me", emoji: "\u{1F602}", at: appleDate(800_000_530)),
+            ])
+    }
+
+    @Test("search carries reactions across conversations")
+    func searchReactions() async throws {
+        let database = ChatDatabase(
+            path: try makeFixture(reactions: [
+                ReactionRow(chat: 1, handle: 0, type: 2000, target: "p:0/m1", at: 800_000_500),
+                ReactionRow(chat: 2, handle: 3, type: 2001, target: "p:0/m3", at: 800_000_600),
+            ]).path)
+        let hits = try await database.searchMessages(
+            query: "n", contact: nil, since: nil, until: nil, limit: 10)
+        #expect(hits.map(\.text) == ["lunch friday?", "running 10 min late"])
+        #expect(hits.map { $0.reactions.map(\.sender) } == [["+15559990000"], ["me"]])
+    }
+
+    @Test("recent shows reactions to the last message and nothing else moves")
+    func recentReactions() async throws {
+        let database = ChatDatabase(
+            path: try makeFixture(reactions: [
+                ReactionRow(chat: 2, handle: 0, type: 2000, target: "p:0/m5", at: 800_000_500),
+                ReactionRow(chat: 1, handle: 0, type: 2000, target: "p:0/m1", at: 800_000_600),
+                ReactionRow(chat: 1, handle: 1, type: 2001, target: "p:0/m1", at: 800_000_700),
+            ]).path)
+        let conversations = try await database.recentConversations(
+            limit: 10, since: nil, unreadOnly: false)
+        let studio = try #require(conversations.first)
+        #expect(studio.name == "Studio friends")
+        #expect(studio.lastMessage == "see you there")
+        #expect(studio.lastFromMe == false)
+        #expect(studio.lastAt == appleDate(800_000_400))
+        #expect(
+            studio.lastMessageReactions == [
+                MessageReaction(
+                    sender: "me", emoji: "\u{2764}\u{FE0F}", at: appleDate(800_000_500))
+            ])
+
+        let maya = try #require(conversations.last)
+        #expect(maya.lastMessage == "ok!")
+        #expect(maya.lastAt == appleDate(800_000_100))
+        #expect(maya.unreadCount == 1)
+        #expect(maya.lastMessageReactions == [])
+    }
+
+    @Test("a database without the emoji column still reads")
+    func reactionsWithoutEmojiColumn() async throws {
+        let database = ChatDatabase(
+            path: try makeFixture(
+                reactions: [
+                    ReactionRow(chat: 1, handle: 0, type: 2000, target: "p:0/m1", at: 800_000_500),
+                    ReactionRow(chat: 1, handle: 0, type: 2006, target: "p:0/m2", at: 800_000_600),
+                ], emojiColumn: false
+            ).path)
+        let transcript = try await database.history(
+            conversation: "+15551234567", since: nil, limit: 10)
+        #expect(
+            transcript.flatMap(\.reactions).map(\.emoji) == ["\u{2764}\u{FE0F}", "(emoji)"])
     }
 
     @Test("a missing database fails with the Full Disk Access sentence")
