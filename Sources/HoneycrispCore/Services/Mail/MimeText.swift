@@ -4,13 +4,18 @@ import Foundation
 /// message of exactly that many bytes, then an XML plist of flags.
 enum Emlx {
     static func bodyText(from data: Data) -> String? {
+        source(from: data).flatMap(MimeText.bodyText(fromRFC822:))
+    }
+
+    /// The raw message, without the count or the flags.
+    static func source(from data: Data) -> Data? {
         guard let newline = data.firstIndex(of: 0x0A) else { return nil }
         let countText = String(decoding: data[data.startIndex..<newline], as: UTF8.self)
             .trimmingCharacters(in: .whitespaces)
         guard let count = Int(countText), count > 0 else { return nil }
         let start = data.index(after: newline)
         let end = data.index(start, offsetBy: count, limitedBy: data.endIndex) ?? data.endIndex
-        return MimeText.bodyText(fromRFC822: Data(data[start..<end]))
+        return Data(data[start..<end])
     }
 }
 
@@ -75,9 +80,14 @@ enum MimeText {
     private static func splitHeaders(_ text: String) -> ([String: String], String) {
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
         guard let split = normalized.range(of: "\n\n") else { return ([:], normalized) }
-        let head = String(normalized[..<split.lowerBound])
-        let body = String(normalized[split.upperBound...])
+        return (
+            headers(in: String(normalized[..<split.lowerBound])),
+            String(normalized[split.upperBound...])
+        )
+    }
 
+    /// Unfolded headers by lowercased name, from lines that end in \n.
+    static func headers(in head: String) -> [String: String] {
         var headers: [String: String] = [:]
         var currentName: String?
         for line in head.split(separator: "\n", omittingEmptySubsequences: false) {
@@ -93,10 +103,10 @@ enum MimeText {
                 .trimmingCharacters(in: .whitespaces)
             currentName = name
         }
-        return (headers, body)
+        return headers
     }
 
-    private static func parameter(_ name: String, in headerValue: String) -> String? {
+    static func parameter(_ name: String, in headerValue: String) -> String? {
         for piece in headerValue.split(separator: ";").dropFirst() {
             let pair = piece.split(separator: "=", maxSplits: 1)
             guard pair.count == 2,
@@ -115,8 +125,13 @@ enum MimeText {
     }
 
     private static func decodeQuotedPrintable(_ text: String) -> String {
+        decodeCharset(
+            quotedPrintableData(Array(text.replacingOccurrences(of: "\r\n", with: "\n").utf8)))
+    }
+
+    /// Decoded bytes, from input whose lines end in \n.
+    static func quotedPrintableData(_ input: [UInt8]) -> Data {
         var bytes: [UInt8] = []
-        let input = Array(text.replacingOccurrences(of: "\r\n", with: "\n").utf8)
         var index = 0
         while index < input.count {
             let byte = input[index]
@@ -136,7 +151,7 @@ enum MimeText {
             bytes.append(byte)
             index += 1
         }
-        return decodeCharset(Data(bytes))
+        return Data(bytes)
     }
 
     private static func hexValue(_ byte: UInt8) -> UInt8? {
@@ -148,7 +163,7 @@ enum MimeText {
         }
     }
 
-    private static func decodeCharset(_ data: Data) -> String {
+    static func decodeCharset(_ data: Data) -> String {
         String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
             ?? String(decoding: data, as: UTF8.self)
     }

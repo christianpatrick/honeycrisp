@@ -8,12 +8,21 @@ import HoneycrispCore
 private actor FakeEnvelopeIndex: EnvelopeIndexReading {
     var threadResult: MailThread
     var locations: [String: String]
+    var summary: MailMessageSummary?
+    var stored: MailSource?
     private(set) var threadCalls = 0
 
-    init(threadResult: MailThread, locations: [String: String] = [:]) {
+    init(
+        threadResult: MailThread, locations: [String: String] = [:],
+        summary: MailMessageSummary? = nil, stored: MailSource? = nil
+    ) {
         self.threadResult = threadResult
         self.locations = locations
+        self.summary = summary
+        self.stored = stored
     }
+
+    func source(forMessageID id: String) async throws -> MailSource? { stored }
 
     func mailboxURLs(forMessageIDs ids: [String]) async throws -> [String: String] {
         locations.filter { id, _ in ids.contains(id) }
@@ -31,7 +40,7 @@ private actor FakeEnvelopeIndex: EnvelopeIndexReading {
         return threadResult
     }
 
-    func messageSummary(id: String) async throws -> MailMessageSummary? { nil }
+    func messageSummary(id: String) async throws -> MailMessageSummary? { summary }
 }
 
 /// A fetcher that answers from a table, or fails the way it is told to.
@@ -441,5 +450,202 @@ struct MailWriteEdgeTests {
                 .setState(messageIDs: ["101"], read: true, flagged: true)
         }
         #expect(error?.message.contains("unchanged") == false)
+    }
+}
+
+/// Stands in for ImageIO: an image fits when its bytes do, and anything
+/// bigger is cut down to the limit.
+private struct FakeFitter: MailImageFitting {
+    func fit(_ image: Data, maxBytes: Int) -> FittedImage? {
+        guard image.first != 0 else { return nil }
+        return FittedImage(data: image.prefix(maxBytes), mimeType: "image/png")
+    }
+}
+
+private func imageMessage(_ images: [(id: String, data: Data?)], text: String = "Numbers") -> Data {
+    var raw = "Content-Type: multipart/related; boundary=R\r\n\r\n--R\r\n"
+    raw += "Content-Type: text/html\r\n\r\n<p>\(text)</p>"
+    for image in images { raw += "<img src=\"cid:\(image.id)\" alt=\"\(image.id)\">" }
+    raw += "<img src=\"https://cdn.example/logo.png\">"
+    for image in images {
+        raw += "\r\n--R\r\nContent-Type: image/png\r\nContent-ID: <\(image.id)>\r\n"
+        raw += "Content-Transfer-Encoding: base64\r\n\r\n"
+        raw += image.data?.base64EncodedString() ?? ""
+    }
+    return Data((raw + "\r\n--R--\r\n").utf8)
+}
+
+/// GH-24: one email with its links and embedded images.
+@Suite("Formatted mail")
+struct FormattedMailTests {
+    private static let summary = MailMessageSummary(
+        id: "101", threadId: "9001", subject: "Q3 numbers", from: "alex@studio.com",
+        fromName: "Alex Rivera", date: Date(timeIntervalSince1970: 1_750_000_000),
+        mailbox: "INBOX", read: true, link: "message://%3Calex-101@studio.com%3E")
+
+    private func service(stored: MailSource?, fetcher: FakeBodyFetcher = FakeBodyFetcher())
+        -> MailService
+    {
+        MailService(
+            reader: FakeEnvelopeIndex(
+                threadResult: thread(missing: []), locations: ["101": inboxURL],
+                summary: Self.summary, stored: stored),
+            composer: UnusedComposer(), marker: RecordingStateWriter(), fetcher: fetcher,
+            images: FakeFitter())
+    }
+
+    @Test("text, links, and embedded images come back in order without asking Mail")
+    func completeMessage() async throws {
+        let source = MailSource(
+            rfc822: imageMessage([("sales", Data([1, 2])), ("costs", Data([3, 4]))]))
+        let fetcher = FakeBodyFetcher()
+        let message = try await service(stored: source, fetcher: fetcher).formattedMessage(id: "101")
+
+        #expect(
+            message.body
+                == "Numbers\n[image 1: sales][image 2: costs]![image](https://cdn.example/logo.png)")
+        #expect(message.subject == "Q3 numbers")
+        #expect(message.threadId == "9001")
+        #expect(message.link == "message://%3Calex-101@studio.com%3E")
+        #expect(
+            message.images == [
+                MailImageEntry(number: 1, description: "sales", attached: true),
+                MailImageEntry(number: 2, description: "costs", attached: true),
+            ])
+        #expect(
+            message.attachedImages == [
+                ToolImage(label: "Image 1: sales", mimeType: "image/png", data: Data([1, 2])),
+                ToolImage(label: "Image 2: costs", mimeType: "image/png", data: Data([3, 4])),
+            ])
+        #expect(message.linkedImages == 1)
+        #expect(message.downloaded == false)
+        #expect(await fetcher.requests.isEmpty)
+    }
+
+    @Test("a split-out image is read from the parts folder before Mail is asked")
+    func partsFolder() async throws {
+        let folder = tempStoreURL("101")
+        let part = folder.appendingPathComponent("2", isDirectory: true)
+        try FileManager.default.createDirectory(at: part, withIntermediateDirectories: true)
+        try Data([9, 9]).write(to: part.appendingPathComponent("a.png"))
+        let fetcher = FakeBodyFetcher()
+        let message = try await service(
+            stored: MailSource(rfc822: imageMessage([("a", nil)]), partsFolder: folder),
+            fetcher: fetcher
+        ).formattedMessage(id: "101")
+        #expect(message.attachedImages.map(\.data) == [Data([9, 9])])
+        #expect(await fetcher.requests.isEmpty)
+    }
+
+    @Test("an image that is not on disk makes Mail hand over the whole message")
+    func missingImage() async throws {
+        let fetcher = FakeBodyFetcher()
+        await fetcher.setSources(["101": imageMessage([("a", Data([7]))])])
+        let message = try await service(
+            stored: MailSource(rfc822: imageMessage([("a", nil)])), fetcher: fetcher
+        ).formattedMessage(id: "101")
+        #expect(message.attachedImages.map(\.data) == [Data([7])])
+        #expect(message.downloaded)
+        #expect(
+            await fetcher.requests == [[MissingBody(messageID: "101", mailboxURL: inboxURL)]])
+    }
+
+    @Test("an image nobody has is listed with a note, and the text still comes back")
+    func unavailableImage() async throws {
+        let fetcher = FakeBodyFetcher()
+        await fetcher.setFailure(ToolFailure("macOS is blocking Honeycrisp from driving Mail."))
+        let message = try await service(
+            stored: MailSource(rfc822: imageMessage([("a", nil)])), fetcher: fetcher
+        ).formattedMessage(id: "101")
+        #expect(message.body.hasPrefix("Numbers"))
+        #expect(message.attachedImages.isEmpty)
+        #expect(message.images.first?.attached == false)
+        #expect(message.images.first?.note?.contains("not on this Mac") == true)
+        #expect(message.downloaded == false)
+    }
+
+    @Test("a message with no source on disk comes from Mail")
+    func missingMessage() async throws {
+        let fetcher = FakeBodyFetcher()
+        await fetcher.setSources(["101": Data("Subject: x\r\n\r\nJust text".utf8)])
+        let message = try await service(stored: nil, fetcher: fetcher).formattedMessage(id: "101")
+        #expect(message.body == "Just text")
+        #expect(message.downloaded)
+    }
+
+    @Test("a message nobody has fails, and an Automation block says how to fix it")
+    func unavailableMessage() async throws {
+        await #expect(throws: ToolFailure.self) {
+            _ = try await service(stored: nil).formattedMessage(id: "101")
+        }
+        let fetcher = FakeBodyFetcher()
+        let blocked = ToolFailure("Grant Automation access in System Settings.")
+        await fetcher.setFailure(blocked)
+        await #expect(throws: blocked) {
+            _ = try await service(stored: nil, fetcher: fetcher).formattedMessage(id: "101")
+        }
+    }
+
+    @Test("the result stays under the size limit, and the largest six images win")
+    func sizeLimits() async throws {
+        let images = (1...8).map { number in
+            (id: "i\(number)", data: Data(repeating: 1, count: number <= 2 ? 50 : 90_000) as Data?)
+        }
+        let source = MailSource(
+            rfc822: imageMessage(images, text: String(repeating: "long words ", count: 9_000)))
+        let message = try await service(stored: source).formattedMessage(id: "101")
+
+        #expect(message.body.count < 60_200)
+        #expect(message.body.contains("too long"))
+        #expect(message.images.filter(\.attached).map(\.number) == [3, 4, 5, 6, 7, 8])
+        #expect(message.images.first?.note != nil)
+        let pictures = message.attachedImages.reduce(0) {
+            $0 + $1.data.base64EncodedString().count
+        }
+        #expect(pictures > 0)
+        #expect(try ToolJSON.encode(message).count + pictures < 140_000)
+    }
+
+    @Test("bytes that are not an image are listed, not attached")
+    func unreadableImage() async throws {
+        let source = MailSource(rfc822: imageMessage([("bad", Data([0, 1]))]))
+        let message = try await service(stored: source).formattedMessage(id: "101")
+        #expect(message.attachedImages.isEmpty)
+        #expect(message.images.first?.note != nil)
+    }
+
+    @Test("a photo the HTML never mentions keeps its place in the message")
+    func unmentionedPhoto() async throws {
+        let raw = """
+            Content-Type: multipart/mixed; boundary=M\r
+            \r
+            --M\r
+            Content-Type: text/html\r
+            \r
+            <p>above</p>\r
+            --M\r
+            Content-Type: image/jpeg; name="photo.jpg"\r
+            Content-Transfer-Encoding: base64\r
+            \r
+            AQI=\r
+            --M\r
+            Content-Type: text/html\r
+            \r
+            <p>below <img src="data:image/png;base64,Aw=="></p>\r
+            --M--\r
+            """
+        let message = try await service(stored: MailSource(rfc822: Data(raw.utf8)))
+            .formattedMessage(id: "101")
+        #expect(message.body == "above\n[image 1: photo.jpg]\nbelow [image 2]")
+        #expect(message.attachedImages.map(\.data) == [Data([1, 2]), Data([3])])
+    }
+
+    @Test("an unknown id fails before anything is read")
+    func unknownMessage() async throws {
+        let empty = MailService(
+            reader: FakeEnvelopeIndex(threadResult: thread(missing: [])),
+            composer: UnusedComposer(), marker: RecordingStateWriter(), fetcher: FakeBodyFetcher(),
+            images: FakeFitter())
+        await #expect(throws: ToolFailure.self) { _ = try await empty.formattedMessage(id: "5") }
     }
 }

@@ -70,6 +70,21 @@ private actor FakeMailService: MailServicing {
         return threadResult
     }
 
+    private(set) var formattedCalls: [String] = []
+    var formattedResult = MailFormattedMessage(
+        summary: alexSummary, body: "See [image 1: chart]",
+        images: [MailImageEntry(number: 1, description: "chart", attached: true)],
+        attachedImages: [
+            ToolImage(label: "Image 1: chart", mimeType: "image/png", data: Data([1, 2]))
+        ],
+        linkedImages: 2, downloaded: false)
+    func setFormattedResult(_ result: MailFormattedMessage) { formattedResult = result }
+
+    func formattedMessage(id: String) async throws -> MailFormattedMessage {
+        formattedCalls.append(id)
+        return formattedResult
+    }
+
     func messageSummary(id: String) async throws -> MailMessageSummary? {
         summaryCalls.append(id)
         return summaryResult
@@ -212,6 +227,55 @@ struct MailToolsTests {
         #expect(outcome.content.contains(#""link":"message://%3Calex-101@studio.com%3E""#))
         #expect(!outcome.content.contains("missing_bodies"))
         #expect(!outcome.content.contains("downloaded_bodies"))
+    }
+
+    @Test("read with a message_id returns that email formatted, images attached")
+    func readFormatted() async throws {
+        let service = FakeMailService()
+        let outcome = try await MailTools(service: service).execute(
+            action: "read", arguments: ["message_id": "101", "thread_id": "9001"], defaultLimit: 20)
+        #expect(await service.formattedCalls == ["101"])
+        #expect(await service.threadCalls.isEmpty)
+
+        let json = try #require(
+            try JSONSerialization.jsonObject(with: Data(outcome.content.utf8)) as? [String: Any])
+        #expect(json["id"] as? String == "101")
+        #expect(json["thread_id"] as? String == "9001")
+        #expect(json["subject"] as? String == "Re: Q3 planning")
+        #expect(json["from_name"] as? String == "Alex Rivera")
+        #expect(json["body"] as? String == "See [image 1: chart]")
+        #expect((json["images"] as? [[String: Any]])?.first?["attached"] as? Bool == true)
+        #expect(json["attached_images"] == nil)
+
+        #expect(outcome.images.map(\.label) == ["Image 1: chart"])
+        #expect(outcome.auditAction == "Read the formatted version of \u{201C}Re: Q3 planning\u{201D}")
+        #expect(
+            outcome.auditSummary
+                == "Returned the text and 1 image. 2 images on a server stayed as links and were not loaded. Nothing was modified."
+        )
+    }
+
+    @Test("a formatted read says when Mail downloaded the message")
+    func readFormattedDownload() async throws {
+        let service = FakeMailService()
+        await service.setFormattedResult(
+            MailFormattedMessage(
+                summary: alexSummary, body: "Hi", images: [], attachedImages: [], linkedImages: 0,
+                downloaded: true))
+        let outcome = try await MailTools(service: service).execute(
+            action: "read", arguments: ["message_id": "101"], defaultLimit: 20)
+        #expect(
+            outcome.auditSummary
+                == "Returned the text and 0 images. Mail handed over the full message, because part of it was not on this Mac. Nothing was modified."
+        )
+    }
+
+    @Test("read needs a thread_id or a message_id")
+    func readValidation() async {
+        await #expect(throws: ToolFailure.self) {
+            _ = try await MailTools(service: FakeMailService()).execute(
+                action: "read", arguments: [:], defaultLimit: 20)
+        }
     }
 
     @Test("a reply draft with no recipients resolves the sender and a Re: subject")

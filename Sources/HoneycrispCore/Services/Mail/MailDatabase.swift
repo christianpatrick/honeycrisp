@@ -294,6 +294,24 @@ public actor MailDatabase: EnvelopeIndexReading {
         )
     }
 
+    /// The raw message from its .emlx, with the folder Mail splits big parts
+    /// into beside it: Messages/ID.partial.emlx goes with Attachments/ID.
+    public func source(forMessageID id: String) async throws -> MailSource? {
+        guard let rowID = Int64(id) else { return nil }
+        var found: MailSource?
+        Self.visitMessages(rowIDs: [rowID], under: mailRoot) { _, file in
+            guard let data = try? Data(contentsOf: file), let rfc822 = Emlx.source(from: data)
+            else { return false }
+            let parts = file.deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("Attachments/\(rowID)", isDirectory: true)
+            found = MailSource(
+                rfc822: rfc822,
+                partsFolder: FileManager.default.fileExists(atPath: parts.path) ? parts : nil)
+            return true
+        }
+        return found
+    }
+
     /// Recipients are a nicety; bodies are the point of mail_read. An
     /// unrecognizable recipients table degrades to empty lists instead of
     /// failing the thread.
@@ -375,17 +393,30 @@ public actor MailDatabase: EnvelopeIndexReading {
         return columns
     }
 
-    /// One bounded walk for all the bodies a thread needs. The on-disk
+    private static func loadBodies(rowIDs: [Int64], under root: URL) -> [Int64: String] {
+        var bodies: [Int64: String] = [:]
+        visitMessages(rowIDs: rowIDs, under: root) { id, file in
+            guard let data = try? Data(contentsOf: file), let body = Emlx.bodyText(from: data)
+            else { return false }
+            bodies[id] = body
+            return true
+        }
+        return bodies
+    }
+
+    /// One bounded walk for all the messages a read needs. The on-disk
     /// shard layout varies by Mail version, so we match filenames
     /// (ROWID.emlx or ROWID.partial.emlx) instead of guessing shards, and
-    /// stop as soon as everything is found.
-    private static func loadBodies(rowIDs: [Int64], under root: URL) -> [Int64: String] {
+    /// stop as soon as read has said yes to every message.
+    private static func visitMessages(
+        rowIDs: [Int64], under root: URL, read: (Int64, URL) -> Bool
+    ) {
         var wanted: [String: Int64] = [:]
         for id in rowIDs {
             wanted["\(id).emlx"] = id
             wanted["\(id).partial.emlx"] = id
         }
-        var bodies: [Int64: String] = [:]
+        var remaining = Set(rowIDs)
         let enumerator = FileManager.default.enumerator(
             at: root,
             includingPropertiesForKeys: [.isRegularFileKey],
@@ -393,15 +424,10 @@ public actor MailDatabase: EnvelopeIndexReading {
         )
         while let entry = enumerator?.nextObject() as? URL {
             guard let id = wanted[entry.lastPathComponent] else { continue }
-            guard bodies[id] == nil else { continue }
-            if let data = try? Data(contentsOf: entry),
-                let body = Emlx.bodyText(from: data)
-            {
-                bodies[id] = body
-            }
-            if bodies.count == Set(rowIDs).count { break }
+            guard remaining.contains(id), read(id, entry) else { continue }
+            remaining.remove(id)
+            if remaining.isEmpty { break }
         }
-        return bodies
     }
 
     // MARK: - SQLite plumbing

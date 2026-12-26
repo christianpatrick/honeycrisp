@@ -157,6 +157,8 @@ public protocol MailServicing: Sendable {
     /// The thread as the Envelope Index knows it, with no fetch, for
     /// resolving a thread_id to the message ids a write targets.
     func indexedThread(id: String, limit: Int) async throws -> MailThread
+    /// One email with its links and embedded images (GH-24).
+    func formattedMessage(id: String) async throws -> MailFormattedMessage
     /// For reply resolution: who sent this message, and what was it called.
     func messageSummary(id: String) async throws -> MailMessageSummary?
     func draft(_ draft: MailDraft) async throws -> MailComposeReceipt
@@ -188,6 +190,8 @@ public protocol EnvelopeIndexReading: Sendable {
     /// Where each message lives, message id to mailbox url, for write
     /// targeting (GH-18). Ids the index does not know are left out.
     func mailboxURLs(forMessageIDs ids: [String]) async throws -> [String: String]
+    /// The raw message on disk, or nil when Mail never downloaded it.
+    func source(forMessageID id: String) async throws -> MailSource?
 }
 
 public protocol MailComposing: Sendable {
@@ -232,17 +236,20 @@ public struct MailService: MailServicing {
     private let composer: any MailComposing
     private let marker: any MailStateWriting
     private let fetcher: any MailBodyFetching
+    private let images: any MailImageFitting
 
     public init(
         reader: any EnvelopeIndexReading,
         composer: any MailComposing,
         marker: any MailStateWriting,
-        fetcher: any MailBodyFetching
+        fetcher: any MailBodyFetching,
+        images: any MailImageFitting = ImageIOFitter()
     ) {
         self.reader = reader
         self.composer = composer
         self.marker = marker
         self.fetcher = fetcher
+        self.images = images
     }
 
     /// The production wiring.
@@ -308,6 +315,47 @@ public struct MailService: MailServicing {
             missingBodies: thread.missingBodies.filter { fetched[$0.messageID] == nil },
             downloadedBodies: fetched.count
         )
+    }
+
+    /// The message on disk, or Mail's own copy when there is none or an
+    /// embedded image is missing from it. An image nobody has never fails
+    /// the read. Server-hosted images are not looked at here or anywhere
+    /// below: loading one can tell the sender the email was opened.
+    public func formattedMessage(id: String) async throws -> MailFormattedMessage {
+        guard let summary = try await reader.messageSummary(id: id) else {
+            throw ToolFailure(
+                "No message matched the id \u{201C}\(id)\u{201D}. Search again for a current id.")
+        }
+        var mail = try await reader.source(forMessageID: id).map(FormattedMail.init)
+        var downloaded = false
+        if mail.map({ $0.missingImages > 0 }) ?? true,
+            let url = try await reader.mailboxURLs(forMessageIDs: [id])[id]
+        {
+            do {
+                let missing = MissingBody(messageID: id, mailboxURL: url)
+                if let source = try await fetcher.sources(for: [missing])[id] {
+                    let full = FormattedMail(MailSource(rfc822: source))
+                    if mail.map({ full.missingImages < $0.missingImages }) ?? true {
+                        mail = full
+                        downloaded = true
+                    }
+                }
+            } catch let failure as ToolFailure where mail == nil {
+                throw failure
+            } catch {
+                // What is on disk stands, with a note on the missing images.
+            }
+        }
+        guard let mail else {
+            throw ToolFailure(
+                "This email is not on this Mac, and Mail did not hand it over. Open it in Mail once, then try again."
+            )
+        }
+        guard !mail.body.isEmpty else {
+            throw ToolFailure("This email has no text or images Honeycrisp can read.")
+        }
+        return try MailFormattedMessage(
+            summary: summary, mail: mail, downloaded: downloaded, images: images)
     }
 
     public func indexedThread(id: String, limit: Int) async throws -> MailThread {
