@@ -37,7 +37,7 @@ mail_read returns the plain text part of an email whenever there is one. Some se
 ### Images
 
 - An image counts as embedded when it is an image part of the message, whether or not the HTML refers to it, or a data: URL in the HTML. One the HTML never mentions keeps its place among the message parts. Numbers follow reading order.
-- Claude Desktop caps a tool result at about 150,000 characters, and base64 may count toward it. The whole result stays under 140,000: the body is cut at 60,000 characters with a sentence saying so, and the images share what is left, at most six, largest first when there are more. They come back in reading order.
+- Some MCP clients cap a tool result at about 150,000 characters, and base64 may count toward it. The whole result stays under 140,000: the body is cut at 60,000 characters with a sentence saying so, and the images share what is left, at most six, largest first when there are more. They come back in reading order.
 - MailImageFitting is the seam that makes an image fit a byte count. ImageIOFitter passes a small PNG, JPEG, GIF, or WebP through and otherwise draws a smaller JPEG on white. It reads the bytes it is handed and nothing else.
 - ToolOutcome and GatewayResult carry images. Both transports build CallTool.Result in one shared place: the JSON text first, then each image after a short text label. A result with images sends no structuredContent, because some clients show only structuredContent when it is there, and the images would be lost.
 
@@ -57,7 +57,7 @@ Failing tests first:
 - ToolGatewayTests and MCPHTTPRouterTests: images reach the MCP result, and structuredContent is left out only then.
 - ImageIOFitterTests, on a Mac: a small image passes through untouched, a big one shrinks under its limit, and bytes that are not an image give nil.
 - Integration, gated behind HONEYCRISP_INTEGRATION=1: recent real messages return a formatted version.
-- Live: read an email with an embedded image from Claude Desktop and Claude Code, and confirm the agent can describe the image. Some people report that Claude Desktop drops images from tool results.
+- Live: read an email with an embedded image from the MCP clients I use, and confirm the agent can describe the image. Some clients are reported to drop images from tool results.
 
 ## Acceptance criteria
 

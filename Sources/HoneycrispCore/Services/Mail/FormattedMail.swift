@@ -184,7 +184,7 @@ public protocol MailImageFitting: Sendable {
 }
 
 extension MailFormattedMessage {
-    /// Claude Desktop caps a tool result at about 150,000 characters, and
+    /// Some MCP clients cap a tool result at about 150,000 characters, and
     /// base64 may count toward it, so everything together stays below that.
     static let resultLimit = 140_000
     static let bodyLimit = 60_000
