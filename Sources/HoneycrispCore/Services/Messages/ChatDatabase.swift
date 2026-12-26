@@ -15,6 +15,7 @@ public actor ChatDatabase: ChatDatabaseReading {
 
     private let path: String
     private var connection: Connection?
+    private var reactionEmojiColumn: Bool?
 
     public init(path: String = NSHomeDirectory() + "/Library/Messages/chat.db") {
         self.path = path
@@ -27,10 +28,10 @@ public actor ChatDatabase: ChatDatabaseReading {
     {
         let db = try open()
         // The newest real message per chat; reactions and system rows are
-        // not messages.
+        // not messages. Reactions to that message are read separately.
         var sql = """
             SELECT c.ROWID, c.guid, c.chat_identifier, c.display_name, c.style,
-                   m.text, m.attributedBody, m.is_from_me, m.date
+                   m.text, m.attributedBody, m.is_from_me, m.date, m.guid
             FROM chat c
             JOIN (
                 SELECT cmj.chat_id AS chat_id, MAX(m.date) AS last_date
@@ -77,7 +78,8 @@ public actor ChatDatabase: ChatDatabaseReading {
             let text = column(statement, 5)
             let blob = blobColumn(statement, 6)
             let fromMe = sqlite3_column_int(statement, 7) == 1
-            let date = appleDate(sqlite3_column_int64(statement, 8))
+            let date = Self.appleDate(sqlite3_column_int64(statement, 8))
+            let messageGUID = column(statement, 9) ?? ""
 
             let participants = try self.participants(db, chatRow: chatRow)
             let name: String
@@ -97,7 +99,9 @@ public actor ChatDatabase: ChatDatabaseReading {
                     lastMessage: Self.messageText(text: text, body: blob),
                     lastFromMe: fromMe,
                     lastAt: date,
-                    unreadCount: try self.unread(db, chatRow: chatRow)
+                    unreadCount: try self.unread(db, chatRow: chatRow),
+                    lastMessageReactions: try self.reactions(db, chatRow: chatRow)[messageGUID]
+                        ?? []
                 ))
         }
         return conversations
@@ -109,7 +113,7 @@ public actor ChatDatabase: ChatDatabaseReading {
         let db = try open()
         var sql = """
             SELECT m.text, m.attributedBody, m.is_from_me, m.date, h.id,
-                   c.guid, c.chat_identifier, c.display_name, c.style
+                   c.guid, c.chat_identifier, c.display_name, c.ROWID, m.guid
             FROM message m
             JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
             JOIN chat c ON c.ROWID = cmj.chat_id
@@ -137,8 +141,7 @@ public actor ChatDatabase: ChatDatabaseReading {
             ORDER BY m.date DESC
             LIMIT ?3
             """
-        var hits: [MessageHit] = []
-        try query(db, sql, bind: { statement in
+        return try hits(db, sql) { statement in
             if let text {
                 bindText(statement, 1, text)
             }
@@ -154,10 +157,7 @@ public actor ChatDatabase: ChatDatabaseReading {
             if let until {
                 sqlite3_bind_int64(statement, 5, Self.appleNanoseconds(until))
             }
-        }) { statement in
-            hits.append(Self.hitRow(statement))
         }
-        return hits
     }
 
     public func history(conversation: String, since: Date?, limit: Int) async throws
@@ -170,7 +170,7 @@ public actor ChatDatabase: ChatDatabaseReading {
         let db = try open()
         var sql = """
             SELECT m.text, m.attributedBody, m.is_from_me, m.date, h.id,
-                   c.guid, c.chat_identifier, c.display_name, c.style
+                   c.guid, c.chat_identifier, c.display_name, c.ROWID, m.guid
             FROM message m
             JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
             JOIN chat c ON c.ROWID = cmj.chat_id
@@ -186,26 +186,40 @@ public actor ChatDatabase: ChatDatabaseReading {
             ORDER BY m.date DESC
             LIMIT ?2
             """
-        var hits: [MessageHit] = []
-        try query(db, sql, bind: { statement in
+        return try hits(db, sql) { statement in
             bindText(statement, 1, target.guid)
             sqlite3_bind_int(statement, 2, Int32(max(0, limit)))
             if let since {
                 sqlite3_bind_int64(statement, 3, Self.appleNanoseconds(since))
             }
-        }) { statement in
-            hits.append(Self.hitRow(statement))
-        }
-        return hits.reversed()
+        }.reversed()
     }
 
-    private static func hitRow(_ statement: OpaquePointer) -> MessageHit {
+    /// Runs a message query and puts each message's reactions on it, reading
+    /// a chat's reactions once however many of its messages matched.
+    private func hits(_ db: OpaquePointer, _ sql: String, bind: (OpaquePointer) -> Void) throws
+        -> [MessageHit]
+    {
+        var hits: [MessageHit] = []
+        var reactionsByChat: [Int64: [String: [MessageReaction]]] = [:]
+        try query(db, sql, bind: bind) { statement in
+            let chatRow = sqlite3_column_int64(statement, 8)
+            let messageGUID = column(statement, 9) ?? ""
+            let chatReactions =
+                try reactionsByChat[chatRow] ?? self.reactions(db, chatRow: chatRow)
+            reactionsByChat[chatRow] = chatReactions
+            hits.append(Self.hitRow(statement, reactions: chatReactions[messageGUID] ?? []))
+        }
+        return hits
+    }
+
+    private static func hitRow(_ statement: OpaquePointer, reactions: [MessageReaction])
+        -> MessageHit
+    {
         let body = Self.messageText(
             text: column(statement, 0), body: blobColumn(statement, 1))
         let fromMe = sqlite3_column_int(statement, 2) == 1
-        let date = Date(
-            timeIntervalSinceReferenceDate: Double(sqlite3_column_int64(statement, 3))
-                / 1_000_000_000)
+        let date = appleDate(sqlite3_column_int64(statement, 3))
         let sender = column(statement, 4)
         let guid = column(statement, 5) ?? ""
         let identifier = column(statement, 6) ?? ""
@@ -216,7 +230,8 @@ public actor ChatDatabase: ChatDatabaseReading {
             conversationId: guid,
             sender: fromMe ? "me" : (sender ?? identifier),
             text: body,
-            at: date
+            at: date,
+            reactions: reactions
         )
     }
 
@@ -330,6 +345,110 @@ public actor ChatDatabase: ChatDatabaseReading {
         return count
     }
 
+    // MARK: - Reactions
+
+    /// The reactions standing on a chat's messages, by message GUID, oldest
+    /// first. Messages stores a reaction as a row of its own that names the
+    /// message it is for, and taking one back as another row, so this replays
+    /// them in order.
+    private func reactions(_ db: OpaquePointer, chatRow: Int64) throws
+        -> [String: [MessageReaction]]
+    {
+        struct Slot: Hashable {
+            let message: String
+            let part: Int
+            let sender: String
+        }
+        struct Standing {
+            let type: Int
+            let emoji: String?
+            let at: Date
+        }
+        let emojiColumn =
+            try hasReactionEmoji(db) ? "m.associated_message_emoji" : "NULL"
+        let sql = """
+            SELECT m.associated_message_type, m.associated_message_guid, \(emojiColumn),
+                   m.is_from_me, m.date, h.id, c.chat_identifier
+            FROM chat_message_join cmj
+            JOIN message m ON m.ROWID = cmj.message_id
+            JOIN chat c ON c.ROWID = cmj.chat_id
+            LEFT JOIN handle h ON h.ROWID = m.handle_id
+            WHERE cmj.chat_id = ?1
+              AND (m.associated_message_type BETWEEN 2000 AND 2007
+                   OR m.associated_message_type BETWEEN 3000 AND 3007)
+            ORDER BY m.date, m.ROWID
+            """
+        // One reaction per person on each part of a message: a new one
+        // replaces the old one, and a removal clears only the reaction it
+        // names, since a change can be written with the removal last.
+        var standing: [Slot: Standing] = [:]
+        try query(db, sql, bind: { sqlite3_bind_int64($0, 1, chatRow) }) { statement in
+            guard let target = column(statement, 1).map(Self.reactionTarget) else { return }
+            let type = Int(sqlite3_column_int(statement, 0))
+            let emoji = column(statement, 2)
+            let fromMe = sqlite3_column_int(statement, 3) == 1
+            let slot = Slot(
+                message: target.message, part: target.part,
+                sender: fromMe ? "me" : (column(statement, 5) ?? column(statement, 6) ?? ""))
+            if type < 3000 {
+                standing[slot] = Standing(
+                    type: type, emoji: emoji,
+                    at: Self.appleDate(sqlite3_column_int64(statement, 4)))
+            } else if let current = standing[slot], current.type == type - 1000,
+                emoji == nil || emoji == current.emoji
+            {
+                standing[slot] = nil
+            }
+        }
+        var byMessage: [String: [MessageReaction]] = [:]
+        for (slot, reaction) in standing {
+            byMessage[slot.message, default: []].append(
+                MessageReaction(
+                    sender: slot.sender,
+                    emoji: Self.reactionEmoji(type: reaction.type, emoji: reaction.emoji),
+                    at: reaction.at))
+        }
+        return byMessage.mapValues { $0.sorted { ($0.at, $0.sender) < ($1.at, $1.sender) } }
+    }
+
+    /// The message a reaction is for: "p:N/GUID" is part N of a message,
+    /// "bp:GUID" is a link or app bubble, and some rows hold the GUID alone.
+    private static func reactionTarget(_ associated: String) -> (message: String, part: Int) {
+        if associated.hasPrefix("p:"), let slash = associated.firstIndex(of: "/") {
+            let part = associated[..<slash].dropFirst(2)
+            return (String(associated[associated.index(after: slash)...]), Int(part) ?? 0)
+        }
+        if associated.hasPrefix("bp:") {
+            return (String(associated.dropFirst(3)), 0)
+        }
+        return (associated, 0)
+    }
+
+    private static func reactionEmoji(type: Int, emoji: String?) -> String {
+        switch type {
+        case 2000: return "\u{2764}\u{FE0F}"
+        case 2001: return "\u{1F44D}"
+        case 2002: return "\u{1F44E}"
+        case 2003: return "\u{1F602}"
+        case 2004: return "\u{203C}\u{FE0F}"
+        case 2005: return "\u{2753}"
+        case 2007: return "(sticker)"
+        default: return emoji ?? "(emoji)"
+        }
+    }
+
+    /// Whether this database stores the emoji of an any-emoji reaction.
+    /// Without the column the rest of the reactions still read.
+    private func hasReactionEmoji(_ db: OpaquePointer) throws -> Bool {
+        if let reactionEmojiColumn { return reactionEmojiColumn }
+        var found = false
+        try query(db, "PRAGMA table_info(message)", bind: { _ in }) { statement in
+            if column(statement, 1) == "associated_message_emoji" { found = true }
+        }
+        reactionEmojiColumn = found
+        return found
+    }
+
     private static func messageText(text: String?, body: Data?) -> String {
         if let text, !text.isEmpty { return text }
         if let body, let extracted = TypedStreamText.extract(from: body) { return extracted }
@@ -337,7 +456,7 @@ public actor ChatDatabase: ChatDatabaseReading {
     }
 
     /// chat.db dates are nanoseconds since 2001-01-01.
-    private func appleDate(_ nanoseconds: Int64) -> Date {
+    private static func appleDate(_ nanoseconds: Int64) -> Date {
         Date(timeIntervalSinceReferenceDate: Double(nanoseconds) / 1_000_000_000)
     }
 

@@ -342,7 +342,8 @@ public enum ToolRegistry {
                 required: ["id"])
         ),
         "messages_recent": Definition(
-            description: "Read the most recent Messages conversations with their latest messages.",
+            description:
+                "Read the most recent Messages conversations with their latest messages and any reactions to them. A reaction sent by \"me\" can be the user's answer.",
             schema: schema(
                 properties: [
                     "limit": prop("integer", "The most conversations to return."),
@@ -353,7 +354,7 @@ public enum ToolRegistry {
         ),
         "messages_search": Definition(
             description:
-                "Search Messages. Filters compose: a keyword, a contact, and a time window all work alone or together; give at least one.",
+                "Search Messages. Filters compose: a keyword, a contact, and a time window all work alone or together; give at least one. Each match lists its reactions: who reacted and with what.",
             schema: schema(
                 properties: [
                     "query": prop("string", "Words to look for in message text."),
@@ -365,7 +366,7 @@ public enum ToolRegistry {
         ),
         "messages_history": Definition(
             description:
-                "Read the transcript of one conversation, oldest first: the full back and forth with a person or group.",
+                "Read the transcript of one conversation, oldest first: the full back and forth with a person or group. Each message lists its reactions: who reacted and with what.",
             schema: schema(
                 properties: [
                     "conversation": prop(

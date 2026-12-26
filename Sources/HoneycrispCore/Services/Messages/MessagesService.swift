@@ -1,5 +1,19 @@
 import Foundation
 
+/// A reaction on a message: who, with what, and when. Stickers have no
+/// emoji to show, so they read "(sticker)".
+public struct MessageReaction: Codable, Equatable, Sendable {
+    public let sender: String
+    public let emoji: String
+    public let at: Date
+
+    public init(sender: String, emoji: String, at: Date) {
+        self.sender = sender
+        self.emoji = emoji
+        self.at = at
+    }
+}
+
 /// One Messages conversation as the model sees it.
 public struct Conversation: Codable, Equatable, Sendable, Identifiable {
     public let id: String
@@ -10,10 +24,12 @@ public struct Conversation: Codable, Equatable, Sendable, Identifiable {
     public let lastFromMe: Bool
     public let lastAt: Date
     public let unreadCount: Int
+    public let lastMessageReactions: [MessageReaction]
 
     public init(
         id: String, name: String, isGroup: Bool, participants: [String],
-        lastMessage: String, lastFromMe: Bool, lastAt: Date, unreadCount: Int
+        lastMessage: String, lastFromMe: Bool, lastAt: Date, unreadCount: Int,
+        lastMessageReactions: [MessageReaction] = []
     ) {
         self.id = id
         self.name = name
@@ -23,23 +39,29 @@ public struct Conversation: Codable, Equatable, Sendable, Identifiable {
         self.lastFromMe = lastFromMe
         self.lastAt = lastAt
         self.unreadCount = unreadCount
+        self.lastMessageReactions = lastMessageReactions
     }
 }
 
-/// One search match.
+/// One message, from a search or a transcript.
 public struct MessageHit: Codable, Equatable, Sendable {
     public let conversation: String
     public let conversationId: String
     public let sender: String
     public let text: String
     public let at: Date
+    public let reactions: [MessageReaction]
 
-    public init(conversation: String, conversationId: String, sender: String, text: String, at: Date) {
+    public init(
+        conversation: String, conversationId: String, sender: String, text: String, at: Date,
+        reactions: [MessageReaction] = []
+    ) {
         self.conversation = conversation
         self.conversationId = conversationId
         self.sender = sender
         self.text = text
         self.at = at
+        self.reactions = reactions
     }
 }
 
