@@ -5,7 +5,9 @@ import UniformTypeIdentifiers
 
 /// Fits images with ImageIO. A small image in a format MCP clients read
 /// passes through untouched. Anything else becomes a JPEG on white, drawn
-/// smaller until it fits. It reads only the bytes it is handed.
+/// smaller until it fits. It reads only the bytes it is handed. Anyone can
+/// send an email, and macOS has decoders for many rare formats, so a format
+/// outside the short list here is refused before its image is decoded.
 public struct ImageIOFitter: MailImageFitting {
     /// Bigger than this on a side and the model scales it down anyway.
     private static let longestSide = 1_568
@@ -13,18 +15,21 @@ public struct ImageIOFitter: MailImageFitting {
         "public.png": "image/png", "public.jpeg": "image/jpeg",
         "com.compuserve.gif": "image/gif", "org.webmproject.webp": "image/webp",
     ]
+    /// iPhone photos. Clients may not read these, so they become JPEGs.
+    private static let convertible: Set<String> = ["public.heic", "public.heif"]
 
     public init() {}
 
     public func fit(_ image: Data, maxBytes: Int) -> FittedImage? {
         guard let source = CGImageSourceCreateWithData(image as CFData, nil),
+            let type = CGImageSourceGetType(source) as String?,
+            Self.readable[type] != nil || Self.convertible.contains(type),
             let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
             let width = properties[kCGImagePropertyPixelWidth] as? Int,
             let height = properties[kCGImagePropertyPixelHeight] as? Int
         else { return nil }
         let longest = max(width, height)
         if image.count <= maxBytes, longest <= Self.longestSide,
-            let type = CGImageSourceGetType(source) as String?,
             let mimeType = Self.readable[type]
         {
             return FittedImage(data: image, mimeType: mimeType)
