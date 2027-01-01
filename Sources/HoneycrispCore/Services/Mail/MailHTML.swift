@@ -3,7 +3,8 @@ import Foundation
 /// Turns an email's HTML part into text an assistant can read without
 /// losing what the plain version leaves out: link addresses, image
 /// descriptions, list bullets, and table cells (GH-24). It only reads the
-/// string it is given, and a server-hosted image stays a link.
+/// string it is given, and a server-hosted image stays a link. A bracket in
+/// the sender's own text gets a backslash, so one without is always ours.
 struct MailHTML {
     /// Where an image that came with the email lives.
     enum EmbeddedImage {
@@ -30,10 +31,26 @@ struct MailHTML {
     /// Image descriptions and file names, short enough to sit in a marker.
     static func description(_ raw: String?) -> String? {
         guard let raw else { return nil }
-        let words = raw.split { $0.isWhitespace || $0 == "[" || $0 == "]" }
+        // By scalar, because a combining accent would hide a bracket.
+        let words = raw.unicodeScalars
+            .split { $0.properties.isWhitespace || markup.contains($0) }
+            .map { String($0) }
         let text = String(words.joined(separator: " ").prefix(200))
         return text.isEmpty ? nil : text
     }
+
+    /// Puts a backslash before the characters links and markers are made of,
+    /// so text from the sender cannot pass for one Honeycrisp wrote.
+    static func escaped(text: String) -> String {
+        var result = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            if markup.contains(scalar) { result.append("\\") }
+            result.append(scalar)
+        }
+        return String(result)
+    }
+
+    private static let markup: Set<Unicode.Scalar> = ["[", "]", "\\"]
 
     // MARK: - State
 
@@ -239,10 +256,20 @@ struct MailHTML {
                 continue
             case _ where scalar.properties.isWhitespace:
                 if line.last != " " { line.append(" ") }
+            case _ where Self.markup.contains(scalar), "(" where endsWithMarker:
+                line.unicodeScalars.append("\\")
+                line.unicodeScalars.append(scalar)
             default:
                 line.unicodeScalars.append(scalar)
             }
         }
+    }
+
+    /// Whether the line ends with a bracket Honeycrisp wrote. A sender's "("
+    /// right after it would turn an image marker into a link.
+    private var endsWithMarker: Bool {
+        let scalars = line.unicodeScalars
+        return scalars.last == "]" && scalars.dropLast().last != "\\"
     }
 
     private mutating func endLine() {
@@ -276,6 +303,11 @@ struct MailHTML {
         } else if text == open.url {
             line += text
         } else if !text.isEmpty {
+            // A "!" right before a link would make it read as an image.
+            if line.unicodeScalars.last == "!" {
+                line.unicodeScalars.removeLast()
+                line += "\\!"
+            }
             line += "[\(text)](\(open.url))"
         }
         if trails, line.last != " " { line.append(" ") }
@@ -288,21 +320,27 @@ struct MailHTML {
         let address = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let scheme = address.prefix(while: { $0 != ":" }).lowercased()
         guard ["http", "https", "mailto", "tel"].contains(scheme) else { return nil }
-        return escaped(address)
+        return escaped(address: address)
     }
 
     private static func serverAddress(_ source: String) -> String? {
-        if source.hasPrefix("//") { return escaped("https:" + source) }
+        if source.hasPrefix("//") { return escaped(address: "https:" + source) }
         let scheme = source.prefix(while: { $0 != ":" }).lowercased()
-        return scheme == "http" || scheme == "https" ? escaped(source) : nil
+        return scheme == "http" || scheme == "https" ? escaped(address: source) : nil
     }
 
-    /// Keeps an address from ending the markdown link early.
-    private static func escaped(_ address: String) -> String {
-        address.split(whereSeparator: \.isNewline).joined()
-            .replacingOccurrences(of: " ", with: "%20")
-            .replacingOccurrences(of: "(", with: "%28")
-            .replacingOccurrences(of: ")", with: "%29")
+    /// Keeps an address from ending the markdown link early, or from holding
+    /// something that reads as another one.
+    private static func escaped(address: String) -> String {
+        var result = ""
+        for scalar in address.unicodeScalars where !CharacterSet.newlines.contains(scalar) {
+            if scalar == " " || scalar == "(" || scalar == ")" || markup.contains(scalar) {
+                result += "%" + String(scalar.value, radix: 16, uppercase: true)
+            } else {
+                result.unicodeScalars.append(scalar)
+            }
+        }
+        return result
     }
 
     private static func imageData(_ source: String) -> Data? {

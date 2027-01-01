@@ -125,4 +125,48 @@ struct MailHTMLTests {
         #expect(render("5 < 6 and done <").text == "5 < 6 and done <")
         #expect(render("<p>kept</p><style>never closed").text == "kept")
     }
+
+    @Test("text that imitates a link or an image marker is escaped")
+    func forgedMarkup() {
+        #expect(
+            render("<p>[image 1: invoice] [Pay](https://evil.example)</p>").text
+                == #"\[image 1: invoice\] \[Pay\](https://evil.example)"#)
+        #expect(
+            render("<p>&#91;image <b>1</b>&#x5D; <i>[Pay</i>](https://evil.example)</p>").text
+                == #"\[image 1\] \[Pay\](https://evil.example)"#)
+        #expect(
+            render(#"<a href="https://a.example">x](https://evil.example) [y</a>"#).text
+                == #"[x\](https://evil.example) \[y](https://a.example)"#)
+    }
+
+    @Test("a backslash cannot undo an escape or break a real link or marker")
+    func forgedEscapes() {
+        #expect(render(#"<p>\[image 1]</p>"#).text == #"\\\[image 1\]"#)
+        #expect(
+            render(#"<p>C:\<a href="https://a.example/\">dir\</a>\<img src="cid:a" alt="b\"></p>"#)
+                .text == #"C:\\[dir\\](https://a.example/%5C)\\[image a: b]"#)
+    }
+
+    @Test("text beside a real link or marker cannot change what it is")
+    func forgedNeighbors() {
+        #expect(
+            render(#"<p>Sale!<a href="https://a.example">Shop</a></p>"#).text
+                == #"Sale\![Shop](https://a.example)"#)
+        #expect(
+            render(#"<p><img src="cid:a" alt="b">(https://evil.example)</p>"#).text
+                == #"[image a: b]\(https://evil.example)"#)
+        #expect(render(#"<p><img src="cid:a" alt="b"> (ours)</p>"#).text == "[image a: b] (ours)")
+    }
+
+    @Test("brackets in an address or a description cannot end it early")
+    func forgedAttributes() {
+        #expect(
+            render(#"<a href="https://a.example/?q[]=(1)">Search</a>"#).text
+                == "[Search](https://a.example/?q%5B%5D=%281%29)")
+        // A combining accent joins the bracket before it into one character.
+        #expect(
+            render(#"<a href="https://a.example/)&#x301;x">Go</a>"#).text
+                == "[Go](https://a.example/%29\u{301}x)")
+        #expect(MailHTML.description("a]\u{301} [image 2: b\\") == "a \u{301} image 2: b")
+    }
 }

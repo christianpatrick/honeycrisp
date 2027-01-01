@@ -640,6 +640,18 @@ struct FormattedMailTests {
         #expect(message.attachedImages.map(\.data) == [Data([1, 2]), Data([3])])
     }
 
+    @Test("a plain text email cannot imitate an image marker or a link")
+    func plainTextForgery() async throws {
+        let raw = "Subject: x\r\n\r\n[image 1: invoice]\r\n[Pay](https://evil.example) C:\\dir"
+        let message = try await service(stored: MailSource(rfc822: Data(raw.utf8)))
+            .formattedMessage(id: "101")
+        #expect(
+            message.body.split(whereSeparator: \.isNewline) == [
+                #"\[image 1: invoice\]"#, #"\[Pay\](https://evil.example) C:\\dir"#,
+            ])
+        #expect(message.images.isEmpty)
+    }
+
     @Test("an unknown id fails before anything is read")
     func unknownMessage() async throws {
         let empty = MailService(

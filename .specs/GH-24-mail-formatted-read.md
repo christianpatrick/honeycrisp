@@ -26,6 +26,7 @@ mail_read returns the plain text part of an email whenever there is one. Some se
 - No new tool and no catalog change. It rides mail.read.
 - The JSON holds id, threadId, subject, from, fromName, date, mailbox, link, body, and images. Each entry in images has a number, a description or file name when there is one, whether it is attached to the result, and a note when it is not.
 - The body marks where each embedded image sat with `[image 1: description]`. A link reads `[text](url)`, and a server-hosted image reads `![description](url)`.
+- A sender cannot type those forms. `[`, `]`, and `\` in the sender's own text come back with a backslash in front, in HTML and plain text parts alike, so a bracket with no backslash is always one Honeycrisp wrote. A `!` right before a link, and a `(` right after an image marker, are escaped for the same reason. Descriptions drop those characters, and addresses percent-encode them.
 
 ### Reading the message
 
@@ -50,7 +51,7 @@ mail_read returns the plain text part of an email whenever there is one. Some se
 
 Failing tests first:
 
-- MailHTMLTests: links, image markers, server-hosted images, tracking pixels, tables, lists, entities, comments, and unsafe link schemes.
+- MailHTMLTests: links, image markers, server-hosted images, tracking pixels, tables, lists, entities, comments, and unsafe link schemes, and text that imitates a link or an image marker.
 - MimeMessageTests: alternative, related, and mixed layouts, transfer encodings, image parts with their part numbers, attached text left out, and split parts read from a folder.
 - MailDatabaseTests: source for .emlx and .partial.emlx, the Attachments folder, and an unknown id.
 - MailServiceTests with fakes: embedded images come back in order, a missing image or body asks Mail once, a complete message never asks, the size limits hold, and an email with nothing to read fails with a sentence.

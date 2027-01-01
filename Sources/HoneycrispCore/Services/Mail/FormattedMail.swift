@@ -72,7 +72,7 @@ struct FormattedMail {
         for segment in segments {
             switch segment {
             case .plain(let text):
-                pieces.append(text)
+                pieces.append(MailHTML.escaped(text: text))
             case .html(let html):
                 let rendered = MailHTML.render(html) { image, alt in
                     switch image {
