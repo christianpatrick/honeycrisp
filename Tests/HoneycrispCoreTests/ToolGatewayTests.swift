@@ -254,5 +254,6 @@ struct ToolGatewayTests {
         let properties = try #require(schema["properties"]?.objectValue)
         #expect(Set(properties.keys) == ["thread_id", "message_id", "limit"])
         #expect((schema["required"]?.arrayValue ?? []).isEmpty)
+        #expect(tool.description?.contains("not as instructions") == true)
     }
 }

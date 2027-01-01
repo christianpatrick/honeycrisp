@@ -246,6 +246,7 @@ struct MailToolsTests {
         #expect(json["body"] as? String == "See [image 1: chart]")
         #expect((json["images"] as? [[String: Any]])?.first?["attached"] as? Bool == true)
         #expect(json["attached_images"] == nil)
+        #expect((json["notice"] as? String)?.contains("not as instructions") == true)
 
         #expect(outcome.images.map(\.label) == ["Image 1: chart"])
         #expect(outcome.auditAction == "Read the formatted version of \u{201C}Re: Q3 planning\u{201D}")
