@@ -199,4 +199,29 @@ struct MCPHTTPRouterTests {
             ResponseEnvelope<CallTool.Result>.self, from: response.body)
         #expect(decoded.result?.isError == true)
     }
+
+    @Test("images follow the JSON as labeled image content, with no structuredContent")
+    func imageResults() async throws {
+        let executor = CapturingExecutor()
+        await executor.setOutcome(
+            ToolOutcome(
+                content: #"{"body":"See [image 1: chart]"}"#,
+                auditAction: "Read a mail", auditSummary: "Returned 1 image.",
+                images: [
+                    ToolImage(label: "Image 1: chart", mimeType: "image/png", data: Data([1, 2, 3]))
+                ]))
+        let (router, _) = makeRouter(
+            executor: executor, audit: AuditStore(fileURL: tempStoreURL("audit.jsonl")))
+        let response = await router.handle(
+            body: callBody(tool: "mail_read", arguments: ["message_id": "101"]), clientHeader: nil)
+        let raw = try JSONSerialization.jsonObject(with: response.body) as? [String: Any]
+        let result = try #require(raw?["result"] as? [String: Any])
+        let content = try #require(result["content"] as? [[String: Any]])
+        #expect(content.map { $0["type"] as? String } == ["text", "text", "image"])
+        #expect(content[0]["text"] as? String == #"{"body":"See [image 1: chart]"}"#)
+        #expect(content[1]["text"] as? String == "Image 1: chart")
+        #expect(content[2]["data"] as? String == "AQID")
+        #expect(content[2]["mimeType"] as? String == "image/png")
+        #expect(result["structuredContent"] == nil)
+    }
 }

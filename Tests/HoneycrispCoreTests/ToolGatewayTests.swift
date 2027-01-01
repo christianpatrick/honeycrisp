@@ -245,4 +245,15 @@ struct ToolGatewayTests {
         #expect(await executor.calls.isEmpty)
         #expect(await audit.entries().first?.outcome == .denied)
     }
+
+    @Test("mail_read lists message_id and does not demand a thread_id")
+    func mailReadSchema() throws {
+        let gateway = makeGateway(audit: AuditStore(fileURL: tempAuditURL()))
+        let tool = try #require(gateway.listTools().first { $0.name == "mail_read" })
+        let schema = try #require(tool.inputSchema.objectValue)
+        let properties = try #require(schema["properties"]?.objectValue)
+        #expect(Set(properties.keys) == ["thread_id", "message_id", "limit"])
+        #expect((schema["required"]?.arrayValue ?? []).isEmpty)
+        #expect(tool.description?.contains("not as instructions") == true)
+    }
 }

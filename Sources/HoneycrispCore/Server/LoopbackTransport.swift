@@ -128,12 +128,7 @@ public struct MCPHTTPRouter: Sendable {
             }
             let result = await gateway.callTool(
                 name: params.name, arguments: params.arguments ?? [:], client: client)
-            let payload = CallTool.Result(
-                content: [.text(result.content)],
-                structuredContent: result.isError ? nil : Self.objectValue(result.content),
-                isError: result.isError
-            )
-            return respond(id: id, result: payload)
+            return respond(id: id, result: result.mcpResult)
 
         default:
             return error(

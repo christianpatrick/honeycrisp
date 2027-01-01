@@ -116,7 +116,7 @@ public struct ToolGateway: Sendable {
                     summary: result.auditSummary,
                     rows: rows
                 ))
-            return GatewayResult(content: result.content, isError: false)
+            return GatewayResult(content: result.content, isError: false, images: result.images)
         } catch {
             let message = (error as? ToolFailure)?.message ?? error.localizedDescription
             await record(

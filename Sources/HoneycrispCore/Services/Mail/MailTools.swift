@@ -183,8 +183,13 @@ public struct MailTools: Sendable {
 
     private func read(_ arguments: [String: Value], defaultLimit: Int) async throws -> ToolOutcome
     {
+        if let messageID = string(arguments["message_id"]), !messageID.isEmpty {
+            return try await readFormatted(messageID)
+        }
         guard let threadID = string(arguments["thread_id"]), !threadID.isEmpty else {
-            throw ToolFailure("mail_read needs the thread_id from mail_search.")
+            throw ToolFailure(
+                "mail_read needs a thread_id from mail_search, or a message_id for the formatted version of one email."
+            )
         }
         let limit = int(arguments["limit"]) ?? defaultLimit
         let thread = try await service.thread(id: threadID, limit: limit)
@@ -210,6 +215,38 @@ public struct MailTools: Sendable {
             auditAction: "Read the thread \u{201C}\(thread.subject)\u{201D}",
             auditSummary: summary + " Nothing was modified.",
             auditRows: rows
+        )
+    }
+
+    private func readFormatted(_ messageID: String) async throws -> ToolOutcome {
+        let message = try await service.formattedMessage(id: messageID)
+        let count = message.attachedImages.count
+        let images = "\(count) image\(count == 1 ? "" : "s")"
+        let linked = message.linkedImages
+        var summary = "Returned the text and \(images)."
+        var rows = [
+            AuditDetailRow(label: "Subject", value: message.subject),
+            AuditDetailRow(label: "From", value: message.fromName ?? message.from),
+            AuditDetailRow(label: "Returned", value: "Formatted text, \(images)"),
+        ]
+        if linked > 0 {
+            summary +=
+                linked == 1
+                ? " 1 image on a server stayed as a link and was not loaded."
+                : " \(linked) images on a server stayed as links and were not loaded."
+            rows.append(AuditDetailRow(label: "Not loaded", value: "\(linked) on a server"))
+        }
+        if message.downloaded {
+            summary +=
+                " Mail handed over the full message, because part of it was not on this Mac."
+            rows.append(AuditDetailRow(label: "Downloaded", value: "The full message"))
+        }
+        return ToolOutcome(
+            content: try ToolJSON.encode(message),
+            auditAction: "Read the formatted version of \u{201C}\(message.subject)\u{201D}",
+            auditSummary: summary + " Nothing was modified.",
+            auditRows: rows,
+            images: message.attachedImages
         )
     }
 

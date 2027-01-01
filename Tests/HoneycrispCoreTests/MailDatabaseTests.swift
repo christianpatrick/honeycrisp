@@ -374,6 +374,40 @@ struct MailDatabaseTests {
         #expect(lunch.missingBodies.isEmpty)
     }
 
+    @Test("source returns the raw message, without the .emlx count or plist")
+    func source() async throws {
+        let fixture = try makeMailFixture()
+        let database = MailDatabase(indexPath: fixture.index, mailRoot: fixture.root)
+        let source = try #require(try await database.source(forMessageID: "101"))
+        let text = String(decoding: source.rfc822, as: UTF8.self)
+        #expect(text.hasPrefix("From: alex@studio.com"))
+        #expect(text.contains("<p>ignored</p>"))
+        #expect(!text.contains("plist"))
+        #expect(source.partsFolder == nil)
+
+        #expect(try await database.source(forMessageID: "102") == nil)
+        #expect(try await database.source(forMessageID: "nope") == nil)
+    }
+
+    @Test("a partial message comes with the parts Mail split out of it")
+    func partialSource() async throws {
+        let fixture = try makeMailFixture()
+        let data = fixture.root.appendingPathComponent(
+            "V10/AccountUUID/INBOX.mbox/BoxUUID/Data/1", isDirectory: true)
+        let raw = Data("Content-Type: text/plain\r\n\r\nHi".utf8)
+        try (Data("\(raw.count)\n".utf8) + raw).write(
+            to: data.appendingPathComponent("Messages/102.partial.emlx"))
+        let part = data.appendingPathComponent("Attachments/102/1.2", isDirectory: true)
+        try FileManager.default.createDirectory(at: part, withIntermediateDirectories: true)
+        try Data([1, 2, 3]).write(to: part.appendingPathComponent("chart.png"))
+
+        let database = MailDatabase(indexPath: fixture.index, mailRoot: fixture.root)
+        let source = try #require(try await database.source(forMessageID: "102"))
+        #expect(source.rfc822 == raw)
+        let split = try #require(source.partsFolder).appendingPathComponent("1.2/chart.png")
+        #expect(try Data(contentsOf: split) == Data([1, 2, 3]))
+    }
+
     @Test("a missing index fails with the Full Disk Access sentence")
     func missingIndex() async {
         let database = MailDatabase(

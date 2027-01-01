@@ -23,14 +23,7 @@ public enum HoneycrispServer {
             ListTools.Result(tools: gateway.listTools())
         }
         await server.withMethodHandler(CallTool.self) { params in
-            let result = await gateway.callTool(
-                name: params.name, arguments: params.arguments ?? [:])
-            return CallTool.Result(
-                content: [.text(result.content)],
-                structuredContent: result.isError
-                    ? nil : MCPHTTPRouter.objectValue(result.content),
-                isError: result.isError
-            )
+            await gateway.callTool(name: params.name, arguments: params.arguments ?? [:]).mcpResult
         }
     }
 

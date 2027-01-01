@@ -28,6 +28,25 @@ struct MailIntegrationTests {
         #expect(!thread.messages.isEmpty)
     }
 
+    @Test("recent messages on disk come back formatted, within the size limit")
+    func formatted() async throws {
+        let database = MailDatabase()
+        let recent = try await database.search(query: nil, mailbox: "INBOX", from: nil, to: nil, since: nil, until: nil, unreadOnly: false, limit: 10)
+        for summary in recent {
+            guard let source = try await database.source(forMessageID: summary.id) else { continue }
+            let mail = FormattedMail(source)
+            let message = try MailFormattedMessage(
+                summary: summary, mail: mail, downloaded: false, images: ImageIOFitter())
+            let pictures = message.attachedImages.reduce(0) {
+                $0 + $1.data.base64EncodedString().count
+            }
+            #expect(try ToolJSON.encode(message).count + pictures < 140_000)
+            // Mail's split-out parts should be found without asking Mail.
+            // A miss here means the Attachments layout differs on this Mac.
+            if source.partsFolder != nil { #expect(mail.missingImages == 0) }
+        }
+    }
+
     @Test("flag state toggles and restores on the newest inbox and archived messages")
     func flagRoundTrip() async throws {
         let database = MailDatabase()
